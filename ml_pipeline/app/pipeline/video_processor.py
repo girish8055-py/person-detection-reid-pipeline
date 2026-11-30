@@ -182,6 +182,11 @@ class VideoProcessor:
         total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         skip_interval = max(1, int(video_fps / self.target_fps))
 
+        # Prepare VideoWriter to save detection video with bounding boxes
+        annotated_video_path = os.path.join(output_folder, "detection_annotated.mp4")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        video_writer = cv2.VideoWriter(annotated_video_path, fourcc, video_fps, (width, height))
+
         frame_count = 0
         detections = []
         timings = dict.fromkeys(("decode", "detect", "reid", "evidence", "keyframes", "vlm"), 0.0)
@@ -308,8 +313,26 @@ class VideoProcessor:
 
         all_persons = person_manager.get_persons()
         
-        # Retain all detected tracks without duration filtering
-        persons = dict(all_persons)
+        # Step 2: Per-Class Temporal Duration Gate
+        # Real drones move fast across frames -> min duration 0.25s
+        # Persons and vehicles persist -> min duration 1.0s / 1.2s to eliminate 1-frame glitches
+        MIN_DURATIONS = {
+            "drone": 0.25,
+            "person": 1.00,
+            "vehicle": 1.20,
+        }
+        persons = {}
+        for p_id, p_data in all_persons.items():
+            obj_cls = p_data.get("class", "person")
+            req_dur = MIN_DURATIONS.get(obj_cls, 1.00)
+            dur = p_data.get("total_duration", 0)
+            if dur >= req_dur:
+                persons[p_id] = p_data
+            else:
+                logger.info(
+                    "Filtered out short track %s (class=%s, duration=%.2fs < %.2fs)",
+                    p_id, obj_cls, dur, req_dur
+                )
 
         # Extract context keyframes (for the VLM) for each detected person
         t0 = time.perf_counter()
@@ -359,6 +382,10 @@ class VideoProcessor:
         t_vlm = time.perf_counter()
         model_classes = self.detector.get_model_classes() if self.detector else None
 
+        # Track objects rejected by VLM as background or noise
+        rejected_target_ids = set()
+        final_persons = {}
+
         if not persons:
             print("[VLM THREAT ANALYSIS] No tracked objects detected in this video to analyze.")
         for p_id, p_data in persons.items():
@@ -372,8 +399,40 @@ class VideoProcessor:
                 fallback_class=p_data.get("class", "person"),
                 allowed_classes=model_classes
             )
+            # Step 4: VLM Negative Rejection Gate - Purge evidence folder if rejected
+            if verified_class in ("background", "noise"):
+                logger.info("[VLM REJECT] Target %s rejected as %s by VLM.", p_id, verified_class)
+                print(f"[VLM REJECT] Target {p_id} rejected as '{verified_class}' by VLM — discarding.")
+                rejected_target_ids.add(p_id)
+                # Purge raw evidence folder for rejected target so no non-verified evidence remains
+                raw_folder = os.path.join(output_folder, str(p_id).lower())
+                if os.path.isdir(raw_folder):
+                    import shutil
+                    shutil.rmtree(raw_folder, ignore_errors=True)
+                continue
+
             if verified_class:
                 p_data["class"] = verified_class
+
+            # Save / Rename evidence frames for VLM-verified targets only:
+            # Name format: vlm_verified_<class>_first.jpg, vlm_verified_<class>_best.jpg, vlm_verified_<class>_last.jpg
+            target_ev_folder = os.path.join(output_folder, str(p_id).lower())
+            if os.path.isdir(target_ev_folder):
+                cls_slug = verified_class.lower()
+                evidence_renames = {
+                    "first_detection.jpg": f"vlm_verified_{cls_slug}_first.jpg",
+                    "middle_detection.jpg": f"vlm_verified_{cls_slug}_middle.jpg",
+                    "best_detection.jpg": f"vlm_verified_{cls_slug}_best.jpg",
+                    "last_detection.jpg": f"vlm_verified_{cls_slug}_last.jpg",
+                }
+                for old_f, new_f in evidence_renames.items():
+                    src_p = os.path.join(target_ev_folder, old_f)
+                    dst_p = os.path.join(target_ev_folder, new_f)
+                    if os.path.isfile(src_p):
+                        try:
+                            os.rename(src_p, dst_p)
+                        except Exception as e:
+                            logger.warning("Could not rename evidence %s to %s: %s", src_p, dst_p, e)
 
             pseudo_result = {
                 "id_number": str(p_id),
@@ -407,6 +466,18 @@ class VideoProcessor:
                 f"[VLM ANALYSIS] Target {p_id} ({p_data['class']}): "
                 f"Severity = Level {sev_level} ({sev_label}) | Action = {p_data['suggest_action']}"
             )
+            final_persons[p_id] = p_data
+
+        persons = final_persons
+
+        print("=" * 70 + "\n")
+
+        json_writer.write(persons)
+
+        # ------------------------------------------------------------------
+        # End of VLM Threat Analysis
+        # ------------------------------------------------------------------
+        persons = final_persons
 
         print("=" * 70 + "\n")
         timings["vlm"] = time.perf_counter() - t_vlm
@@ -437,17 +508,56 @@ class VideoProcessor:
         return persons
 
 
-def _annotate_context_frame(frame, bbox, pid):
+def extract_behavior_clip_and_keyframes(video_path: str, best_time: float, fps: float, output_folder: str, person_id: str, entry_time: float = None, exit_time: float = None, target_bbox=None):
     """
-    Draw a prominent red bounding box around the target object in the frame,
-    providing full environmental context while clearly identifying the target.
+    Extracts context keyframes sampled at 0.5 FPS (1 frame every 2 seconds)
+    across the active trajectory of the target, as well as a behavior clip.
+
+    target_bbox: (x1, y1, x2, y2) bounding box of the specific target.
+        The target's red bounding box is drawn onto each context frame so the VLM
+        maintains exact target focus within full scene context.
     """
-    if bbox is None:
-        return frame
-    try:
-        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
-    except (TypeError, ValueError, IndexError):
-        return frame
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        logger.error("Could not open video to extract clip for person %s", person_id)
+        return None, []
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_sec = total_frames / fps if fps > 0 else 0
+
+    # Calculate frame range
+    if entry_time is None or exit_time is None:
+        start_time = max(0.0, best_time - 2.0)
+        end_time = min(total_sec, start_time + 5.0)
+    else:
+        start_time = max(0.0, entry_time)
+        end_time = min(total_sec, max(exit_time, entry_time + 1.0))
+
+    start_frame = int(start_time * fps)
+    end_frame = int(end_time * fps)
+
+    pid_str = str(person_id).lower()
+    folder_name = pid_str if pid_str.startswith(("person_", "vehicle_")) else f"person_{pid_str}"
+    person_folder = os.path.join(output_folder, folder_name)
+    os.makedirs(person_folder, exist_ok=True)
+
+    clip_path = os.path.join(person_folder, "behavior_clip.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(clip_path, fourcc, fps, (width, height))
+
+    def _annotate_context_frame(frame, bbox, pid):
+        """
+        Draw a prominent red bounding box around the target object in the frame,
+        providing full environmental context while clearly identifying the target.
+        """
+        if bbox is None:
+            return frame
+        try:
+            x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+        except (TypeError, ValueError, IndexError):
+            return frame
 
     annotated = frame.copy()
     # Draw red bounding box (3px thick) around the target
