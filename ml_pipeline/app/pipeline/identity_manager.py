@@ -23,9 +23,10 @@ from pipeline.reid.embedding_database import PersonRecord
 
 class IdentityManager:
 
-    def __init__(self, weights_path: Optional[str] = None):
+    def __init__(self, weights_path: Optional[str] = None, extractor: Optional[UniversalReIDExtractor] = None):
         self.config = ReIDConfig(weights_path=weights_path) if weights_path else ReIDConfig()
-        self.extractor = UniversalReIDExtractor(weights_path=weights_path, device=self.config.device)
+        # Pass a shared extractor to avoid rebuilding the ReID network for every video.
+        self.extractor = extractor or UniversalReIDExtractor(weights_path=weights_path, device=self.config.device)
         self.core = ReIDCore(self.config)
 
     def resolve(self, track_id, crop_bgr, bbox, confidence=1.0, timestamp=None, obj_class=None):

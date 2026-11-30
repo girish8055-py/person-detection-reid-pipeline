@@ -14,6 +14,19 @@ import sys
 import threading
 import time
 
+import torch
+
+# GPU is mandatory: never fall back to CPU silently (a CPU run takes 15-20x longer).
+if not torch.cuda.is_available():
+    print(
+        f"FATAL: CUDA is not available (torch {torch.__version__}). "
+        "Start the worker with the venv-gpu environment.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+DEVICE = "cuda:0"
+
 from pipeline.video_processor import VideoProcessor
 from worker.worker import start_worker
 
@@ -44,6 +57,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger(__name__)
+logger.info("Using GPU %s: %s (torch %s, CUDA %s)",
+            DEVICE, torch.cuda.get_device_name(0), torch.__version__, torch.version.cuda)
 
 # Set OLLAMA_MODELS to point directly to local vlm_models folder inside the project
 VLM_MODELS_PATH = os.path.join(BASE_DIR, "vlm_models")

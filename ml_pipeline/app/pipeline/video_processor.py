@@ -25,7 +25,8 @@ from pipeline.json_writer import JsonWriter
 from pipeline.screenshot_manager import ScreenshotManager
 from pipeline.identity_manager import IdentityManager
 from pipeline.reid.utils import crop_person
-from pipeline.reid.config import prefix_for_class
+from pipeline.reid.config import ReIDConfig, prefix_for_class
+from pipeline.reid.reid_model import UniversalReIDExtractor
 from pipeline.telemetry import TelemetryReader
 from pipeline.utils import format_time, get_severity_from_label, resolve_severity, ensure_detailed_suggested_action, limit_text_words
 from pipeline.vlm_verifier import verify_object_class
@@ -86,6 +87,8 @@ class VideoProcessor:
         self.confidence = confidence
         self.reid_weights_path = reid_weights_path
         self.target_fps = target_fps
+        # ReID network is loaded once and shared by every job.
+        self.reid_extractor = UniversalReIDExtractor(weights_path=reid_weights_path, device=ReIDConfig().device)
         # The default model is optional at startup: tasks may supply their own
         # model, which process_video() loads on demand.
         if model_path and os.path.exists(model_path):
@@ -141,7 +144,7 @@ class VideoProcessor:
         print(f"\n[DETECTION ENGINE] Active model being used for detection: {display_name}\n")
         logger.info("[DETECTION ENGINE] Active model being used for detection: %s", display_name)
 
-        identity_manager = IdentityManager(weights_path=self.reid_weights_path)
+        identity_manager = IdentityManager(weights_path=self.reid_weights_path, extractor=self.reid_extractor)
         person_manager = PersonManager()
         json_writer = JsonWriter(output_folder=output_folder)
         screenshot_manager = ScreenshotManager(output_folder=output_folder)
@@ -179,13 +182,10 @@ class VideoProcessor:
         total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         skip_interval = max(1, int(video_fps / self.target_fps))
 
-        # Prepare VideoWriter to save detection video with bounding boxes
-        annotated_video_path = os.path.join(output_folder, "detection_annotated.mp4")
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        video_writer = cv2.VideoWriter(annotated_video_path, fourcc, video_fps, (width, height))
-
         frame_count = 0
         detections = []
+        timings = dict.fromkeys(("decode", "detect", "reid", "evidence", "keyframes", "vlm"), 0.0)
+        t_job = time.perf_counter()
 
         def report(pct, msg):
             if progress_callback:
@@ -199,14 +199,19 @@ class VideoProcessor:
         MIN_HITS = 2
 
         while True:
-            ret, frame = cap.read()
-            if not ret:
+            # grab() decodes; retrieve() (BGR conversion) only for frames sent to detection.
+            t0 = time.perf_counter()
+            if not cap.grab():
                 break
 
             frame_count += 1
             current_time = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
 
             if frame_count % skip_interval == 0:
+                ret, frame = cap.retrieve()
+                if not ret:
+                    break
+                timings["decode"] += time.perf_counter() - t0
                 
                 # Enforce real-world flight data boundaries if telemetry exists
                 if telemetry_reader is not None and getattr(telemetry_reader, 'samples', None):
@@ -218,7 +223,9 @@ class VideoProcessor:
                     if rw_ts < flight_start_ts or rw_ts > flight_end_ts:
                         continue
 
+                t0 = time.perf_counter()
                 raw_detections = self.detector.detect(frame)
+                timings["detect"] += time.perf_counter() - t0
 
                 # Maintain Frame-Hit Counter across frames for all tracked objects
                 for det in raw_detections:
@@ -236,6 +243,7 @@ class VideoProcessor:
 
                     crops = [crop_person(frame, bbox, pad_ratio=0.05) for bbox in bboxes]
 
+                    t0 = time.perf_counter()
                     person_ids = identity_manager.resolve_batch(
                         track_ids=track_ids,
                         crops_bgr=crops,
@@ -244,6 +252,7 @@ class VideoProcessor:
                         timestamp=current_time,
                         classes=[det.get("class", "person") for det in detections],
                     )
+                    timings["reid"] += time.perf_counter() - t0
 
                     for det, person_id in zip(detections, person_ids):
                         det["person_id"] = person_id
@@ -282,56 +291,17 @@ class VideoProcessor:
 
                     print(f"[DETECTION] Frame {frame_count} @ {time_str} | {len(detections)} detection(s): {', '.join(det_info)}")
 
+                    t0 = time.perf_counter()
                     for det in detections:
                         target_id = det.get("target_id") or det.get("person_id")
                         screenshot_manager.save_detection_evidence(frame, target_id, det)
+                    timings["evidence"] += time.perf_counter() - t0
 
-            # Draw bounding boxes and clean pill-box IDs on the annotated video frame
-            if detections and video_writer.isOpened():
-                annotated_frame = frame.copy()
-                rendered_count = 0
-                for det in detections:
-                    tid = det.get("track_id")
-                    # NOISE SUPPRESSION: Only render confirmed tracks
-                    if tid is not None and track_hits.get(tid, 0) < MIN_HITS:
-                        continue
-
-                    bbox = det.get("bbox")
-                    if bbox and len(bbox) >= 4:
-                        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
-                        person_id = det.get("person_id", "N/A")
-                        conf = det.get("confidence", 0.0)
-                        display_id = str(person_id)
-                        label = f"{display_id} ({conf:.2f})"
-                        
-                        # Draw bounding box
-                        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                        
-                        # Calculate text label dimensions for background pill box
-                        (w, h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                        lbl_y1 = max(y1 - h - 10, 5)
-                        lbl_y2 = lbl_y1 + h + 6
-                        
-                        # Filled black background rectangle behind label text
-                        cv2.rectangle(annotated_frame, (x1, lbl_y1), (x1 + w + 8, lbl_y2), (0, 0, 0), cv2.FILLED)
-                        # Green label text over black background
-                        cv2.putText(annotated_frame, label, (x1 + 4, lbl_y2 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
-                        rendered_count += 1
-                if rendered_count > 0:
-                    video_writer.write(annotated_frame)
-                else:
-                    video_writer.write(frame)
-            elif video_writer.isOpened():
-                video_writer.write(frame)
-
-            if total_frames > 0 and frame_count % 30 == 0:
+            if total_frames > 0 and frame_count % 300 == 0:
                 pct = min(99.0, 100.0 * frame_count / total_frames)
                 report(pct, f"Processed frame {frame_count}/{int(total_frames)}")
 
         cap.release()
-        if video_writer.isOpened():
-            video_writer.release()
-            logger.info("Saved annotated verification video to: %s", annotated_video_path)
 
         final_time = frame_count / video_fps if video_fps > 0 else time.time()
         person_manager.finalize(final_time)
@@ -341,7 +311,9 @@ class VideoProcessor:
         # Retain all detected tracks without duration filtering
         persons = dict(all_persons)
 
-        # Extract entry and exit keyframes (and behavior clip) for each detected person
+        # Extract context keyframes (for the VLM) for each detected person
+        t0 = time.perf_counter()
+        keyframe_targets = []
         for p_id, p_data in persons.items():
             appearances = p_data.get("appearances", [])
             best_app = max(appearances, key=lambda x: x.get("duration", 0), default=None)
@@ -355,19 +327,18 @@ class VideoProcessor:
                 # a different object visible in the same frame.
                 target_bbox = p_data.get("last_bbox") or p_data.get("entry_bbox")
 
-                clip_path, kf_paths = extract_behavior_clip_and_keyframes(
-                    video_path=video_path,
-                    best_time=best_time,
-                    fps=video_fps,
-                    output_folder=output_folder,
-                    person_id=p_id,
-                    entry_time=overall_entry,
-                    exit_time=overall_exit,
-                    target_bbox=target_bbox,
-                )
-                p_data["behavior_clip"] = clip_path
-                p_data["keyframes"] = kf_paths
+                keyframe_targets.append(dict(
+                    person_id=p_id, best_time=best_time, entry_time=overall_entry,
+                    exit_time=overall_exit, target_bbox=target_bbox,
+                ))
 
+        if keyframe_targets:
+            # One decode pass for all targets (previously one pass + mp4 clip per target).
+            kf_by_id = extract_keyframes_single_pass(video_path, video_fps, output_folder, keyframe_targets)
+            for p_id, kf_paths in kf_by_id.items():
+                persons[p_id]["behavior_clip"] = None
+                persons[p_id]["keyframes"] = kf_paths
+        timings["keyframes"] = time.perf_counter() - t0
 
 
         # ------------------------------------------------------------------
@@ -385,6 +356,7 @@ class VideoProcessor:
 
         from worker.worker import get_vlm_behavior_description_and_action
 
+        t_vlm = time.perf_counter()
         model_classes = self.detector.get_model_classes() if self.detector else None
 
         if not persons:
@@ -437,8 +409,16 @@ class VideoProcessor:
             )
 
         print("=" * 70 + "\n")
+        timings["vlm"] = time.perf_counter() - t_vlm
 
         json_writer.write(persons)
+
+        total = time.perf_counter() - t_job
+        logger.info(
+            "[TIMING] %d frames (%.0fs video, %d sampled) | total %.1fs | %s",
+            frame_count, frame_count / video_fps if video_fps else 0, frame_count // skip_interval, total,
+            " ".join(f"{k}={v:.1f}s" for k, v in timings.items()),
+        )
 
         print("\n" + "=" * 70)
         print("[DETECTION OUTPUT SUMMARY]")
@@ -457,108 +437,101 @@ class VideoProcessor:
         return persons
 
 
-def extract_behavior_clip_and_keyframes(video_path: str, best_time: float, fps: float, output_folder: str, person_id: str, entry_time: float = None, exit_time: float = None, target_bbox=None):
+def _annotate_context_frame(frame, bbox, pid):
     """
-    Extracts context keyframes sampled at 0.5 FPS (1 frame every 2 seconds)
-    across the active trajectory of the target, as well as a behavior clip.
+    Draw a prominent red bounding box around the target object in the frame,
+    providing full environmental context while clearly identifying the target.
+    """
+    if bbox is None:
+        return frame
+    try:
+        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+    except (TypeError, ValueError, IndexError):
+        return frame
 
-    target_bbox: (x1, y1, x2, y2) bounding box of the specific target.
-        The target's red bounding box is drawn onto each context frame so the VLM
-        maintains exact target focus within full scene context.
+    annotated = frame.copy()
+    # Draw red bounding box (3px thick) around the target
+    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 3)
+
+    label = f"Target {pid}"
+    cv2.putText(
+        annotated,
+        label,
+        (x1, max(y1 - 10, 25)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 0, 255),
+        2
+    )
+    return annotated
+
+
+def extract_keyframes_single_pass(video_path: str, fps: float, output_folder: str, targets: list) -> dict:
+    """
+    Writes the context keyframes used by the VLM
+    (1 frame every 2 s across each target's span, plus its last frame, with the
+    target's red box) for ALL targets in a single sequential pass, without
+    writing behavior clips.
+
+    targets: list of dicts with person_id, best_time, entry_time, exit_time, target_bbox.
+    Returns {person_id: [keyframe paths]}.
     """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        logger.error("Could not open video to extract clip for person %s", person_id)
-        return None, []
+        logger.error("Could not open video to extract keyframes: %s", video_path)
+        return {t["person_id"]: [] for t in targets}
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_sec = total_frames / fps if fps > 0 else 0
+    sample_step = max(1, int(round(fps * 2.0)))
 
-    # Calculate frame range
-    if entry_time is None or exit_time is None:
-        start_time = max(0.0, best_time - 2.0)
-        end_time = min(total_sec, start_time + 5.0)
-    else:
-        start_time = max(0.0, entry_time)
-        end_time = min(total_sec, max(exit_time, entry_time + 1.0))
+    wanted = {}   # absolute frame index -> [(path, bbox, person_id)]
+    planned = {}  # person_id -> [paths]
+    for t in targets:
+        entry_time, exit_time = t["entry_time"], t["exit_time"]
+        if entry_time is None or exit_time is None:
+            start_time = max(0.0, t["best_time"] - 2.0)
+            end_time = min(total_sec, start_time + 5.0)
+        else:
+            start_time = max(0.0, entry_time)
+            end_time = min(total_sec, max(exit_time, entry_time + 1.0))
+        start_frame = int(start_time * fps)
+        last_frame = min(int(end_time * fps), total_frames - 1)
 
-    start_frame = int(start_time * fps)
-    end_frame = int(end_time * fps)
+        pid_str = str(t["person_id"]).lower()
+        folder_name = pid_str if pid_str.startswith(("person_", "vehicle_")) else f"person_{pid_str}"
+        person_folder = os.path.join(output_folder, folder_name)
+        os.makedirs(person_folder, exist_ok=True)
 
-    pid_str = str(person_id).lower()
-    folder_name = pid_str if pid_str.startswith(("person_", "vehicle_")) else f"person_{pid_str}"
-    person_folder = os.path.join(output_folder, folder_name)
-    os.makedirs(person_folder, exist_ok=True)
+        paths = []
+        n = last_frame - start_frame + 1
+        if n > 0:
+            idxs = list(range(0, n, sample_step))
+            if idxs[-1] != n - 1:
+                idxs.append(n - 1)
+            for seq_num, f_idx in enumerate(idxs, 1):
+                path = os.path.join(person_folder, f"context_frame_{seq_num:02d}_{f_idx / fps if fps > 0 else 0:.1f}s.jpg")
+                wanted.setdefault(start_frame + f_idx, []).append((path, t["target_bbox"], t["person_id"]))
+                paths.append(path)
+        planned[t["person_id"]] = paths
 
-    clip_path = os.path.join(person_folder, "behavior_clip.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(clip_path, fourcc, fps, (width, height))
-
-    def _annotate_context_frame(frame, bbox, pid):
-        """
-        Draw a prominent red bounding box around the target object in the frame,
-        providing full environmental context while clearly identifying the target.
-        """
-        if bbox is None:
-            return frame
-        try:
-            x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
-        except (TypeError, ValueError, IndexError):
-            return frame
-
-        annotated = frame.copy()
-        # Draw red bounding box (3px thick) around the target
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 3)
-
-        label = f"Target {pid}"
-        cv2.putText(
-            annotated,
-            label,
-            (x1, max(y1 - 10, 25)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0, 0, 255),
-            2
-        )
-        return annotated
-
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    frames = []
-
-    current_frame = start_frame
-    while current_frame <= end_frame:
-        ret, frame = cap.read()
-        if not ret:
+    # Sequential decode (grab is cheap); convert only the frames we need.
+    pos = 0
+    for f_idx in sorted(wanted):
+        while pos < f_idx and cap.grab():
+            pos += 1
+        if pos < f_idx:
             break
-        # Draw target bounding box on every frame written to behavior_clip.mp4
-        annotated_frame = _annotate_context_frame(frame, target_bbox, person_id)
-        out.write(annotated_frame)
-        frames.append(annotated_frame)
-        current_frame += 1
-
+        ok, frame = cap.read()
+        pos += 1
+        if not ok:
+            break
+        for path, bbox, pid in wanted[f_idx]:
+            # Annotated twice on purpose: the old path drew the box/label on the clip
+            # frame and again on save, and OpenCV 5's anti-aliased text darkens on
+            # a second pass. Keeps the VLM's keyframe images byte-identical.
+            annotated = _annotate_context_frame(_annotate_context_frame(frame, bbox, pid), bbox, pid)
+            cv2.imwrite(path, annotated)
     cap.release()
-    out.release()
 
-    # Sample keyframes at 0.5 FPS (1 frame every 2 seconds)
-    keyframe_paths = []
-    if frames:
-        sample_step = max(1, int(round(fps * 2.0)))
-        kf_candidates = []
-        for idx in range(0, len(frames), sample_step):
-            kf_candidates.append((idx, frames[idx]))
-        
-        # Ensure the final frame is included if not already present
-        if (len(frames) - 1) not in [idx for idx, _ in kf_candidates]:
-            kf_candidates.append((len(frames) - 1, frames[-1]))
-
-        for seq_num, (f_idx, kf_frame) in enumerate(kf_candidates, 1):
-            sec_offset = f_idx / fps if fps > 0 else 0
-            kf_name = f"context_frame_{seq_num:02d}_{sec_offset:.1f}s.jpg"
-            save_frame = _annotate_context_frame(kf_frame, target_bbox, person_id)
-            kf_path = os.path.join(person_folder, kf_name)
-            cv2.imwrite(kf_path, save_frame)
-            keyframe_paths.append(kf_path)
-
-    return clip_path, keyframe_paths
+    return {pid: [p for p in paths if os.path.exists(p)] for pid, paths in planned.items()}

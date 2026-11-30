@@ -38,7 +38,7 @@ class UniversalReIDExtractor:
     """
 
     def __init__(self, weights_path: Optional[str] = None, device: str = "cuda"):
-        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+        self.device = torch.device(device)
         logger.info(
             "Initializing ConvNeXt-Base ReID Extractor on %s (timm pretrained)...",
             self.device,

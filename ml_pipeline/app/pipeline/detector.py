@@ -64,16 +64,17 @@ class PersonDetector:
             List of tracked detections.
         """
 
-        import torch
-        device = 0 if torch.cuda.is_available() else "cpu"
-        
         results = self.model.track(
             source=frame,
             persist=True,
             tracker=self.tracker,
             conf=self.confidence,
             iou=0.50,
-            device=device,
+            device=0,  # GPU only; app.py exits at startup if CUDA is missing
+            half=True,
+            # ultralytics 8.4.x stores half=True as quantize=16; passing it explicitly stops
+            # Model.predict() from rebuilding the predictor (and resetting the tracker) every frame.
+            quantize=16,
             verbose=False
         )
 

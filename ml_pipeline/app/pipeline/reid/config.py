@@ -22,7 +22,7 @@ class ReIDConfig:
     input_size: Tuple[int, int] = (224, 224)  # standard input size
 
     # ---------------- Device ----------------
-    device: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
+    device: str = "cuda:0"  # GPU only; app.py exits at startup if CUDA is missing
     use_fp16: bool = True  # safe on RTX 3050, halves VRAM + speeds up inference
 
     # ---------------- Matching ----------------
