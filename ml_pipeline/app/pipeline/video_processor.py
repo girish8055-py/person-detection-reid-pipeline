@@ -20,6 +20,7 @@ import time
 import cv2
 
 from pipeline.detector import PersonDetector
+from pipeline.job_metrics import describe_device, ollama_device
 from pipeline.person_manager import PersonManager
 from pipeline.json_writer import JsonWriter
 from pipeline.screenshot_manager import ScreenshotManager
@@ -109,6 +110,7 @@ class VideoProcessor:
         model_name: str = None,
         telemetry_data: list = None,
         video_start_epoch: float = None,
+        metrics=None,
     ):
         """
         Runs the full detection + ReID pipeline on a video file.
@@ -124,6 +126,7 @@ class VideoProcessor:
             telemetry_data: optional in-memory telemetry data list.
             video_start_epoch: unix timestamp marking when the VIDEO started
                 recording. Passed to TelemetryReader.
+            metrics: optional JobMetrics that receives the device used per stage.
 
         Returns:
             dict: {person_id: person_data} -- same shape as person_manager.get_persons()
@@ -209,10 +212,12 @@ class VideoProcessor:
             if not cap.grab():
                 break
 
+            timings["decode"] += time.perf_counter() - t0
             frame_count += 1
             current_time = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
 
             if frame_count % skip_interval == 0:
+                t0 = time.perf_counter()
                 ret, frame = cap.retrieve()
                 if not ret:
                     break
@@ -490,6 +495,17 @@ class VideoProcessor:
             frame_count, frame_count / video_fps if video_fps else 0, frame_count // skip_interval, total,
             " ".join(f"{k}={v:.1f}s" for k, v in timings.items()),
         )
+        devices = {
+            "decode": "CPU",
+            "detect": describe_device(self.detector.device) if self.detector.device else "not run",
+            "reid": describe_device(self.reid_extractor.device) if timings["reid"] else "not run",
+            "evidence/keyframes": "CPU",
+            "vlm": ollama_device("qwen2.5vl:7b") if (persons or rejected_target_ids) else "not run",
+        }
+        logger.info("[DEVICE] %s", " | ".join(f"{k}={v}" for k, v in devices.items()))
+        if metrics is not None:
+            metrics.devices.update(devices)
+            metrics.video_seconds = frame_count / video_fps if video_fps else 0.0
 
         print("\n" + "=" * 70)
         print("[DETECTION OUTPUT SUMMARY]")
@@ -508,56 +524,17 @@ class VideoProcessor:
         return persons
 
 
-def extract_behavior_clip_and_keyframes(video_path: str, best_time: float, fps: float, output_folder: str, person_id: str, entry_time: float = None, exit_time: float = None, target_bbox=None):
+def _annotate_context_frame(frame, bbox, pid):
     """
-    Extracts context keyframes sampled at 0.5 FPS (1 frame every 2 seconds)
-    across the active trajectory of the target, as well as a behavior clip.
-
-    target_bbox: (x1, y1, x2, y2) bounding box of the specific target.
-        The target's red bounding box is drawn onto each context frame so the VLM
-        maintains exact target focus within full scene context.
+    Draw a prominent red bounding box around the target object in the frame,
+    providing full environmental context while clearly identifying the target.
     """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        logger.error("Could not open video to extract clip for person %s", person_id)
-        return None, []
-
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_sec = total_frames / fps if fps > 0 else 0
-
-    # Calculate frame range
-    if entry_time is None or exit_time is None:
-        start_time = max(0.0, best_time - 2.0)
-        end_time = min(total_sec, start_time + 5.0)
-    else:
-        start_time = max(0.0, entry_time)
-        end_time = min(total_sec, max(exit_time, entry_time + 1.0))
-
-    start_frame = int(start_time * fps)
-    end_frame = int(end_time * fps)
-
-    pid_str = str(person_id).lower()
-    folder_name = pid_str if pid_str.startswith(("person_", "vehicle_")) else f"person_{pid_str}"
-    person_folder = os.path.join(output_folder, folder_name)
-    os.makedirs(person_folder, exist_ok=True)
-
-    clip_path = os.path.join(person_folder, "behavior_clip.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(clip_path, fourcc, fps, (width, height))
-
-    def _annotate_context_frame(frame, bbox, pid):
-        """
-        Draw a prominent red bounding box around the target object in the frame,
-        providing full environmental context while clearly identifying the target.
-        """
-        if bbox is None:
-            return frame
-        try:
-            x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
-        except (TypeError, ValueError, IndexError):
-            return frame
+    if bbox is None:
+        return frame
+    try:
+        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+    except (TypeError, ValueError, IndexError):
+        return frame
 
     annotated = frame.copy()
     # Draw red bounding box (3px thick) around the target

@@ -1,6 +1,7 @@
 # Virtual environment & secret config
 .venv/
 venv/
+venv-gpu/
 ENV/
 .env
 

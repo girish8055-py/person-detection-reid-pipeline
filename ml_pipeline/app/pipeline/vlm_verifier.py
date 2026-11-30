@@ -189,10 +189,9 @@ def ensure_ollama_model(model_name: str = "qwen2.5vl:7b", ollama_host: str = "ht
         if res.status_code == 200:
             models_data = res.json().get("models", [])
             installed_names = [m.get("name", "") for m in models_data]
-            installed_bases = [m.get("name", "").split(":")[0] for m in models_data]
 
-            target_base = model_name.split(":")[0]
-            if model_name in installed_names or target_base in installed_bases:
+            # Exact tag match: another size (e.g. qwen2.5vl:3b) does not satisfy a 7b request.
+            if model_name in installed_names:
                 logger.info("[VLM INIT] Model '%s' is already installed in Ollama. Ready.", model_name)
                 print(f"[VLM INIT] Model '{model_name}' is already installed in Ollama. Ready.")
                 return True

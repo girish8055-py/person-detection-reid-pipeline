@@ -24,6 +24,7 @@ if os.path.exists(_vlm_models_path):
     os.environ["OLLAMA_MODELS"] = _vlm_models_path
 
 from downloader import download_video, download_file, download_model
+from pipeline.job_metrics import JobMetrics
 from pipeline.telemetry import parse_video_start_epoch
 from pipeline.utils import get_severity_from_label, resolve_severity, ensure_detailed_suggested_action, limit_text_words
 
@@ -359,6 +360,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
         flightdata_path = None
         active_server_name = None
         active_base_url = None
+        metrics = None
 
         try:
             if app_module.processing_lock.locked():
@@ -382,6 +384,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             base_url = active_base_url
             task_id = job["task_id"]
             flight_id = job["flight_id"]
+            metrics = JobMetrics(task_id, server_name)
 
             logger.info(
                 "[%s] Auto-pulled pending job from server: Task ID = %s",
@@ -426,6 +429,8 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                         server_name, task_id, video_err
                     )
                     update_status(task_id, "PENDING", base_url=base_url)
+                    metrics.status = "RETRY (reset to PENDING)"
+                    metrics.finish()
                     task_id = None  # Prevent except block from calling update_failed()
                     time.sleep(30)
                     continue
@@ -433,6 +438,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                     # Non-network error (e.g., 404, corrupt file) — let it fail permanently
                     raise
 
+            metrics.mark("download_video")
             csv_path = None
             flightdata_path = None
             video_start_epoch = None
@@ -461,6 +467,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             # -----------------------------
             # Download Detection Model (if URL provided or active model fetched)
             # -----------------------------
+            metrics.mark("telemetry")
             model_url = job.get("model_url")
             model_name = job.get("model_name")
             if not model_url:
@@ -511,6 +518,8 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                         server_name, task_id
                     )
                     update_status(task_id, "PENDING", base_url=base_url)
+                    metrics.status = "RETRY (reset to PENDING)"
+                    metrics.finish()
                     task_id = None
                     time.sleep(30)
                     continue
@@ -524,6 +533,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             # Run Detection
             # -----------------------------
 
+            metrics.mark("model_download")
             with app_module.processing_lock:
 
                 persons = app_module.processor.process_video(
@@ -540,9 +550,12 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
 
                     model_path=model_path,
 
-                    model_name=model_name
+                    model_name=model_name,
+
+                    metrics=metrics
 
                 )
+            metrics.mark("processing")
 
             # -----------------------------
             # -----------------------------
@@ -680,6 +693,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             # Build JSON
             # -----------------------------
 
+            metrics.mark("evidence_upload")
             payload = build_result_json(
                 persons
             )
@@ -767,14 +781,18 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             # -----------------------------
 
             try:
-                update_completed(
+                metrics.mark("build_results")
+                sent = update_completed(
                     task_id,
                     payload["results"],
                     files=files_to_upload,
                     file_sizes=file_sizes,
                     base_url=base_url
                 )
-                logger.info("[%s] Task %s Completed and sent to admin.", server_name, task_id)
+                metrics.status = "COMPLETED" if sent else "RESULTS NOT SENT"
+                if sent:
+                    logger.info("[%s] Task %s Completed and sent to admin.", server_name, task_id)
+                metrics.mark("send_results")
             # -----------------------------
             # Cleanup: Delete downloaded video, CSV files, and local output folder after processing.
             # -----------------------------
@@ -810,9 +828,15 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                     except Exception:
                         pass
 
+            metrics.mark("cleanup")
+            metrics.finish()
+
         except Exception as e:
 
             logger.exception("[%s] Error in worker loop: %s", server_name, e)
+            if metrics is not None:
+                metrics.status = "FAILED"
+                metrics.finish()
 
             if task_id is not None:
                 try:

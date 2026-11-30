@@ -69,6 +69,11 @@ class PersonDetector:
             return [normalize_class(v) for v in names_dict]
         return []
 
+    @property
+    def device(self):
+        """Device the last detection actually ran on (None before the first one)."""
+        return getattr(getattr(self.model, "predictor", None), "device", None)
+
     def detect(self, frame):
         """
         Detect and track people in a frame.
@@ -77,41 +82,17 @@ class PersonDetector:
             List of tracked detections.
         """
 
-        import torch
-        # Check if CUDA has sufficient free memory (>1GB) to allocate cuBLAS workspace
-        device = "cpu"
-        if torch.cuda.is_available():
-            try:
-                free_bytes, _ = torch.cuda.mem_get_info()
-                if free_bytes > 1024 * 1024 * 1024:
-                    device = 0
-            except Exception:
-                pass
-        
-        try:
-            results = self.model.track(
-                source=frame,
-                persist=True,
-                tracker=self.tracker,
-                conf=self.confidence,
-                iou=0.50,
-                device=device,
-                verbose=False
-            )
-        except RuntimeError as oom_cuda:
-            if "cuda" in str(oom_cuda).lower() and device != "cpu":
-                logger.warning("CUDA memory constrained; running tracker on CPU fallback: %s", oom_cuda)
-                results = self.model.track(
-                    source=frame,
-                    persist=True,
-                    tracker=self.tracker,
-                    conf=self.confidence,
-                    iou=0.50,
-                    device="cpu",
-                    verbose=False
-                )
-            else:
-                raise oom_cuda
+        results = self.model.track(
+            source=frame,
+            persist=True,
+            tracker=self.tracker,
+            conf=self.confidence,
+            iou=0.50,
+            device=0,  # GPU only; app.py exits at startup if CUDA is missing
+            half=True,
+            quantize=16,
+            verbose=False
+        )
 
         raw_detections = []
 

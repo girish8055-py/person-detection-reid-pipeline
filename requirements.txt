@@ -13,3 +13,5 @@ yacs
 h5py
 tensorboard
 pyyaml
+psutil
+nvidia-ml-py
