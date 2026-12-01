@@ -350,6 +350,24 @@ SERVERS_CONFIG = [
 ]
 
 
+def _cleanup_job_files(server_name, output_folder, *downloads):
+    """Delete a job's downloaded files and local output folder. Never raises."""
+    for path in downloads:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+                logger.info("[%s] Deleted temporary downloaded file: %s", server_name, path)
+            except Exception as clean_err:
+                logger.warning("[%s] Could not delete temporary file %s: %s", server_name, path, clean_err)
+
+    if output_folder and os.path.exists(output_folder):
+        try:
+            shutil.rmtree(output_folder)
+            logger.info("[%s] Cleaned up local job output directory: %s", server_name, output_folder)
+        except Exception as clean_err:
+            logger.warning("[%s] Could not delete local output directory %s: %s", server_name, output_folder, clean_err)
+
+
 def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
     logger.info("[%s] Automatic Multi-Server Pipeline Worker Started", server_name)
 
@@ -358,6 +376,8 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
         video_path = None
         csv_path = None
         flightdata_path = None
+        output_folder = None
+        files_to_upload = {}
         active_server_name = None
         active_base_url = None
         metrics = None
@@ -591,14 +611,15 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                             person_dir = alt_dir2
                 
                 # Evidence Upload Policy:
-                # ONLY images that have been verified by the VLM (prefixed with vlm_verified)
-                # are uploaded and sent as evidence to the admin.
+                # ONLY images verified by the VLM (vlm_verified_*), or of a strong track kept
+                # despite a VLM rejection (unverified_*), are uploaded as evidence.
+                ev_prefix = pval.get("evidence_prefix", "vlm_verified")
                 cls_slug = det_cls.lower()
                 evidence_items = [
-                    (f"vlm_verified_{cls_slug}_first.jpg", f"{raw_person_id}_first_{time_str}.jpg"),
-                    (f"vlm_verified_{cls_slug}_middle.jpg", f"{raw_person_id}_middle_{time_str}.jpg"),
-                    (f"vlm_verified_{cls_slug}_last.jpg", f"{raw_person_id}_last_{time_str}.jpg"),
-                    (f"vlm_verified_{cls_slug}_best.jpg", f"{raw_person_id}_{time_str}.jpg"),
+                    (f"{ev_prefix}_{cls_slug}_first.jpg", f"{raw_person_id}_first_{time_str}.jpg"),
+                    (f"{ev_prefix}_{cls_slug}_middle.jpg", f"{raw_person_id}_middle_{time_str}.jpg"),
+                    (f"{ev_prefix}_{cls_slug}_last.jpg", f"{raw_person_id}_last_{time_str}.jpg"),
+                    (f"{ev_prefix}_{cls_slug}_best.jpg", f"{raw_person_id}_{time_str}.jpg"),
                 ]
                 
                 uploaded_evidence_map = {}
@@ -615,7 +636,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                         found = False
                         if os.path.exists(person_dir):
                             for fname in os.listdir(person_dir):
-                                if fname.startswith("vlm_verified_") and src_name.split("_")[-1] in fname:
+                                if fname.startswith(f"{ev_prefix}_") and src_name.split("_")[-1] in fname:
                                     src_file = os.path.join(person_dir, fname)
                                     found = True
                                     break
@@ -803,21 +824,7 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                     except Exception:
                         pass
 
-                for path in (video_path, csv_path, flightdata_path):
-                    if path and os.path.exists(path):
-                        try:
-                            os.remove(path)
-                            logger.info("[%s] Deleted temporary downloaded file: %s", server_name, path)
-                        except Exception as clean_err:
-                            logger.warning("[%s] Could not delete temporary file %s: %s", server_name, path, clean_err)
-
-                # Delete local job output directory (keyframes, annotated video, local crops)
-                if output_folder and os.path.exists(output_folder):
-                    try:
-                        shutil.rmtree(output_folder)
-                        logger.info("[%s] Cleaned up local job output directory: %s", server_name, output_folder)
-                    except Exception as clean_out_err:
-                        logger.warning("[%s] Could not delete local output directory %s: %s", server_name, output_folder, clean_out_err)
+                _cleanup_job_files(server_name, output_folder, video_path, csv_path, flightdata_path)
 
                 # Remove temporary local debug JSON if created
                 app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -834,6 +841,13 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
         except Exception as e:
 
             logger.exception("[%s] Error in worker loop: %s", server_name, e)
+            for f in files_to_upload.values():
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            # A failed job must not leave its video, CSVs or images behind.
+            _cleanup_job_files(server_name, output_folder, video_path, csv_path, flightdata_path)
             if metrics is not None:
                 metrics.status = "FAILED"
                 metrics.finish()

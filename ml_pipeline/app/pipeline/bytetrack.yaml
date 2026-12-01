@@ -1,8 +1,8 @@
 # ByteTrack configuration tuned for sensitive aerial detection including small drones
 tracker_type: bytetrack
-track_high_thresh: 0.25   # First association stage threshold
+track_high_thresh: 0.15   # First association stage threshold
 track_low_thresh: 0.10    # Second association stage threshold for low-score/occluded matches
-new_track_thresh: 0.25    # Threshold to spawn a new track (allows small/distant drones)
+new_track_thresh: 0.15    # Keep <= lowest class conf in detector.py, or weak persons/vehicles never start a track
 track_buffer: 30          # Frames to keep lost tracks alive
-match_thresh: 0.80        # Matching threshold for linear assignment
-fuse_score: True          # Fuse detection score with motion/IoU for matching
+match_thresh: 0.90        # Matching threshold for linear assignment
+fuse_score: False         # True requires IoU*conf > 0.3 to confirm a track, so objects with conf <= 0.3 are never confirmed

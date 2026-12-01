@@ -6,8 +6,9 @@ to the local VLM (LLaVA via Ollama) to independently verify whether each
 tracked object is a person or vehicle.  This corrects YOLO misclassifications
 (e.g. person labeled as vehicle) before the final result is built.
 
-The VLM receives ONLY the cropped frame images with no class hint, so it
-must decide purely from visual content.
+The VLM receives clean padded crops of the target (verify_crop_*.jpg, thin red
+box, no class text), taken from the frames where YOLO detected it. Context
+keyframes are only used when no crop is available.
 """
 
 import base64
@@ -54,16 +55,14 @@ def verify_object_class(
     candidate_images = []
     if keyframe_paths:
         target_dir = os.path.dirname(keyframe_paths[0])
-        for pref in ["best_detection.jpg", "middle_detection.jpg", "first_detection.jpg"]:
+        for pref in ["verify_crop_1.jpg", "verify_crop_2.jpg"]:
             cand = os.path.join(target_dir, pref)
             if os.path.exists(cand) and cand not in candidate_images:
                 candidate_images.append(cand)
 
-    for kp in keyframe_paths:
-        if kp not in candidate_images:
-            candidate_images.append(kp)
-        if len(candidate_images) >= 2:
-            break
+    # A crop is never mixed with a full frame, where a small target is only a few pixels.
+    if not candidate_images:
+        candidate_images = list(keyframe_paths[:2])
 
     images_b64: List[str] = []
     for kp in candidate_images[:2]:
@@ -103,6 +102,7 @@ def verify_object_class(
         f"Verify the visual classification of the object (detector tentatively labeled it as '{clean_fallback}').\n"
         f"You MUST classify the object into EXACTLY ONE of the supported classes: [{valid_list_str}].\n\n"
         "CRITICAL INSTRUCTIONS:\n"
+        "  - The target is the object inside the thin RED box; judge only that object. It may be small or blurry.\n"
         "  - Examine the visual shape and features of the target object in the frame.\n"
         "  - Base your classification strictly on the true physical shape of the subject.\n"
         "  - If the image shows only empty ground, grass, rocks, tree branches, shadows, road markings, or noise without any person, vehicle, or drone, classify as 'background'.\n"

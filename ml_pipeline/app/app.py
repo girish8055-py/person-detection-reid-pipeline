@@ -88,7 +88,7 @@ processor = VideoProcessor(
     model_path=MODEL_PATH,
     reid_weights_path=REID_WEIGHTS_PATH,
     confidence=0.55,
-    target_fps=2,
+    target_fps=5,
 )
 
 processing_lock = threading.Lock()  # ensures only one video processes at a time

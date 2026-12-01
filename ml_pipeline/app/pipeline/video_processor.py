@@ -15,6 +15,7 @@ to a single video/job, not the whole app.
 
 import logging
 import os
+import shutil
 import time
 
 import cv2
@@ -33,6 +34,11 @@ from pipeline.utils import format_time, get_severity_from_label, resolve_severit
 from pipeline.vlm_verifier import verify_object_class
 
 logger = logging.getLogger(__name__)
+
+# A VLM "background"/"noise" verdict may not delete a track YOLO saw at least this
+# often with at least this mean confidence; it is kept and marked UNVERIFIED.
+STRONG_TRACK_MIN_HITS = int(os.getenv("STRONG_TRACK_MIN_HITS", "10"))
+STRONG_TRACK_MIN_CONF = float(os.getenv("STRONG_TRACK_MIN_CONF", "0.60"))
 
 
 def _rename_identity(persons, old_id, new_id, p_data, output_folder):
@@ -185,11 +191,6 @@ class VideoProcessor:
         total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         skip_interval = max(1, int(video_fps / self.target_fps))
 
-        # Prepare VideoWriter to save detection video with bounding boxes
-        annotated_video_path = os.path.join(output_folder, "detection_annotated.mp4")
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        video_writer = cv2.VideoWriter(annotated_video_path, fourcc, video_fps, (width, height))
-
         frame_count = 0
         detections = []
         timings = dict.fromkeys(("decode", "detect", "reid", "evidence", "keyframes", "vlm"), 0.0)
@@ -205,6 +206,8 @@ class VideoProcessor:
         # Tracklet persistence gate (min_hits >= 2 to catch small/brief targets while avoiding 1-frame glitches)
         track_hits = {}
         MIN_HITS = 2
+        history = {}       # target id -> [(0-based frame index, bbox, confidence)]
+        verify_crops = {}  # target id -> [(confidence, time, crop)], best two
 
         while True:
             # grab() decodes; retrieve() (BGR conversion) only for frames sent to detection.
@@ -304,6 +307,8 @@ class VideoProcessor:
                     t0 = time.perf_counter()
                     for det in detections:
                         target_id = det.get("target_id") or det.get("person_id")
+                        history.setdefault(target_id, []).append((frame_count - 1, det["bbox"], det["confidence"]))
+                        _keep_verify_crop(verify_crops.setdefault(target_id, []), frame, det, current_time)
                         screenshot_manager.save_detection_evidence(frame, target_id, det)
                     timings["evidence"] += time.perf_counter() - t0
 
@@ -350,14 +355,9 @@ class VideoProcessor:
                 overall_exit = appearances[-1]["exit_time"] if appearances else best_app["exit_time"]
                 best_time = (best_app["entry_time"] + best_app["exit_time"]) / 2
 
-                # Pass the target's last known bounding box so keyframes are
-                # cropped to ONLY that target — prevents VLM from describing
-                # a different object visible in the same frame.
-                target_bbox = p_data.get("last_bbox") or p_data.get("entry_bbox")
-
                 keyframe_targets.append(dict(
                     person_id=p_id, best_time=best_time, entry_time=overall_entry,
-                    exit_time=overall_exit, target_bbox=target_bbox,
+                    exit_time=overall_exit, history=history.get(p_id, []),
                 ))
 
         if keyframe_targets:
@@ -366,6 +366,7 @@ class VideoProcessor:
             for p_id, kf_paths in kf_by_id.items():
                 persons[p_id]["behavior_clip"] = None
                 persons[p_id]["keyframes"] = kf_paths
+                _write_verify_crops(os.path.join(output_folder, str(p_id).lower()), verify_crops.get(p_id, []))
         timings["keyframes"] = time.perf_counter() - t0
 
 
@@ -405,16 +406,28 @@ class VideoProcessor:
                 allowed_classes=model_classes
             )
             # Step 4: VLM Negative Rejection Gate - Purge evidence folder if rejected
+            unverified = False
             if verified_class in ("background", "noise"):
-                logger.info("[VLM REJECT] Target %s rejected as %s by VLM.", p_id, verified_class)
-                print(f"[VLM REJECT] Target {p_id} rejected as '{verified_class}' by VLM — discarding.")
-                rejected_target_ids.add(p_id)
-                # Purge raw evidence folder for rejected target so no non-verified evidence remains
-                raw_folder = os.path.join(output_folder, str(p_id).lower())
-                if os.path.isdir(raw_folder):
-                    import shutil
-                    shutil.rmtree(raw_folder, ignore_errors=True)
-                continue
+                confs = [h[2] for h in history.get(p_id, [])]
+                mean_conf = sum(confs) / len(confs) if confs else 0.0
+                unverified = len(confs) >= STRONG_TRACK_MIN_HITS and mean_conf >= STRONG_TRACK_MIN_CONF
+                if not unverified:
+                    # Purge the rejected target's images; nothing of it is kept.
+                    shutil.rmtree(os.path.join(output_folder, str(p_id).lower()), ignore_errors=True)
+                    logger.info(
+                        "[VLM REJECT] Target %s rejected as %s by VLM (hits=%d, mean conf=%.2f).",
+                        p_id, verified_class, len(confs), mean_conf,
+                    )
+                    print(f"[VLM REJECT] Target {p_id} rejected as '{verified_class}' by VLM — discarding.")
+                    rejected_target_ids.add(p_id)
+                    continue
+                logger.warning(
+                    "[VLM OVERRIDE] Target %s: VLM said %s but the track is strong (hits=%d, mean conf=%.2f); "
+                    "keeping '%s' as UNVERIFIED.",
+                    p_id, verified_class, len(confs), mean_conf, p_data.get("class", "person"),
+                )
+                verified_class = p_data.get("class", "person")
+                p_data["evidence_prefix"] = "unverified"
 
             if verified_class:
                 p_data["class"] = verified_class
@@ -424,11 +437,12 @@ class VideoProcessor:
             target_ev_folder = os.path.join(output_folder, str(p_id).lower())
             if os.path.isdir(target_ev_folder):
                 cls_slug = verified_class.lower()
+                ev_prefix = p_data.get("evidence_prefix", "vlm_verified")
                 evidence_renames = {
-                    "first_detection.jpg": f"vlm_verified_{cls_slug}_first.jpg",
-                    "middle_detection.jpg": f"vlm_verified_{cls_slug}_middle.jpg",
-                    "best_detection.jpg": f"vlm_verified_{cls_slug}_best.jpg",
-                    "last_detection.jpg": f"vlm_verified_{cls_slug}_last.jpg",
+                    "first_detection.jpg": f"{ev_prefix}_{cls_slug}_first.jpg",
+                    "middle_detection.jpg": f"{ev_prefix}_{cls_slug}_middle.jpg",
+                    "best_detection.jpg": f"{ev_prefix}_{cls_slug}_best.jpg",
+                    "last_detection.jpg": f"{ev_prefix}_{cls_slug}_last.jpg",
                 }
                 for old_f, new_f in evidence_renames.items():
                     src_p = os.path.join(target_ev_folder, old_f)
@@ -455,6 +469,8 @@ class VideoProcessor:
             description, suggest_action, vlm_class, vlm_severity = (
                 get_vlm_behavior_description_and_action(pseudo_result, kf_paths)
             )
+            if unverified:
+                description = f"UNVERIFIED: {description}"
             p_data["description"] = limit_text_words(description, 30)
 
             reid_cnt = p_data.get("reidentification_count", 0)
@@ -524,6 +540,44 @@ class VideoProcessor:
         return persons
 
 
+def _keep_verify_crop(kept, frame, det, t, top=2, min_gap=1.0):
+    """Keep the `top` most confident crops of a target, at least min_gap seconds apart."""
+    conf = det["confidence"]
+    near = next((k for k in kept if abs(k[1] - t) < min_gap), None)
+    rival = near or (min(kept, key=lambda k: k[0]) if len(kept) >= top else None)
+    if rival is not None:
+        if conf <= rival[0]:
+            return
+        kept[:] = [k for k in kept if k is not rival]
+    kept.append((conf, t, _make_verify_crop(frame, det["bbox"])))
+
+
+def _make_verify_crop(frame, bbox, min_side=96, out_side=512):
+    """Padded, enlarged crop with a thin red box just outside the target and no text."""
+    fh, fw = frame.shape[:2]
+    x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+    side = max(2 * max(x2 - x1, y2 - y1), min_side)
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    left, top = max(0, cx - side // 2), max(0, cy - side // 2)
+    crop = frame[top:min(fh, cy + side // 2), left:min(fw, cx + side // 2)]
+    scale = out_side / max(crop.shape[:2])
+    crop = cv2.resize(crop, None, fx=scale, fy=scale,
+                      interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+    pad = 4
+    p1 = (int((x1 - left) * scale) - pad, int((y1 - top) * scale) - pad)
+    p2 = (int((x2 - left) * scale) + pad, int((y2 - top) * scale) + pad)
+    cv2.rectangle(crop, p1, p2, (0, 0, 255), 2)
+    return crop
+
+
+def _write_verify_crops(folder, kept):
+    if not kept:
+        return
+    os.makedirs(folder, exist_ok=True)
+    for i, (_, _, crop) in enumerate(sorted(kept, key=lambda k: -k[0]), 1):
+        cv2.imwrite(os.path.join(folder, f"verify_crop_{i}.jpg"), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
 def _annotate_context_frame(frame, bbox, pid):
     """
     Draw a prominent red bounding box around the target object in the frame,
@@ -560,7 +614,9 @@ def extract_keyframes_single_pass(video_path: str, fps: float, output_folder: st
     target's red box) for ALL targets in a single sequential pass, without
     writing behavior clips.
 
-    targets: list of dicts with person_id, best_time, entry_time, exit_time, target_bbox.
+    targets: list of dicts with person_id, best_time, entry_time, exit_time, history
+    (history: [(0-based frame index, bbox, confidence)] -- each keyframe is snapped to the
+    nearest frame the target was detected in, so its box is the box from that frame).
     Returns {person_id: [keyframe paths]}.
     """
     cap = cv2.VideoCapture(video_path)
@@ -586,8 +642,8 @@ def extract_keyframes_single_pass(video_path: str, fps: float, output_folder: st
         last_frame = min(int(end_time * fps), total_frames - 1)
 
         pid_str = str(t["person_id"]).lower()
-        folder_name = pid_str if pid_str.startswith(("person_", "vehicle_")) else f"person_{pid_str}"
-        person_folder = os.path.join(output_folder, folder_name)
+        # Same folder as the evidence images, for every class (drone_001, person_001, ...)
+        person_folder = os.path.join(output_folder, pid_str)
         os.makedirs(person_folder, exist_ok=True)
 
         paths = []
@@ -596,9 +652,12 @@ def extract_keyframes_single_pass(video_path: str, fps: float, output_folder: st
             idxs = list(range(0, n, sample_step))
             if idxs[-1] != n - 1:
                 idxs.append(n - 1)
+            boxes = {h[0]: h[1] for h in t["history"]}
+            if boxes:
+                idxs = sorted({min(boxes, key=lambda f: abs(f - (start_frame + i))) - start_frame for i in idxs})
             for seq_num, f_idx in enumerate(idxs, 1):
                 path = os.path.join(person_folder, f"context_frame_{seq_num:02d}_{f_idx / fps if fps > 0 else 0:.1f}s.jpg")
-                wanted.setdefault(start_frame + f_idx, []).append((path, t["target_bbox"], t["person_id"]))
+                wanted.setdefault(start_frame + f_idx, []).append((path, boxes.get(start_frame + f_idx), t["person_id"]))
                 paths.append(path)
         planned[t["person_id"]] = paths
 
