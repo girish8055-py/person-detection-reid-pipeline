@@ -16,9 +16,9 @@ DEFAULT_TRACKER_CONFIG = os.path.join(os.path.dirname(__file__), "bytetrack.yaml
 # Class-specific confidence and bounding box geometry filters
 # Eliminates background clutter and road markings while preserving small/distant drones
 DEFAULT_CLASS_THRESHOLDS = {
-    "drone":   {"conf": 0.25, "min_w": 8,  "min_h": 8,  "min_area": 50},
-    "person":  {"conf": 0.15, "min_w": 10, "min_h": 18, "min_area": 200},
-    "vehicle": {"conf": 0.15, "min_w": 18, "min_h": 16, "min_area": 320},
+    "drone":   {"conf": 0.35, "min_w": 8,  "min_h": 8,  "min_area": 50},
+    "person":  {"conf": 0.40, "min_w": 10, "min_h": 18, "min_area": 200},
+    "vehicle": {"conf": 0.40, "min_w": 18, "min_h": 16, "min_area": 320},
 }
 
 
