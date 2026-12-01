@@ -105,7 +105,9 @@ def verify_object_class(
         "  - The target is the object inside the thin RED box; judge only that object. It may be small or blurry.\n"
         "  - Examine the visual shape and features of the target object in the frame.\n"
         "  - Base your classification strictly on the true physical shape of the subject.\n"
-        "  - If the image shows only empty ground, grass, rocks, tree branches, shadows, road markings, or noise without any person, vehicle, or drone, classify as 'background'.\n"
+        "  - HOST DRONE PARTS (IMPORTANT): If the box contains a close-up of a propeller, rotor, motor, arm, wire, or landing gear attached to the edge/corner of the frame (part of the host drone carrying the camera, NOT a separate flying drone in the distance), classify it as 'background' so it is dropped.\n"
+        "  - VEHICLES VS PEOPLE: If the object inside the box is a car, van, truck, SUV, bus, or any wheeled motorized vehicle, classify it as 'vehicle' (even if people are standing next to it).\n"
+        "  - If the image shows only empty ground, grass, rocks, tree branches, shadows, road markings, or noise without any person, vehicle, or separate drone, classify as 'background'.\n"
         f"  - Do NOT invent outside classes. Your response MUST be one of: [{valid_list_str}].\n\n"
         "Respond with ONLY a JSON object:\n"
         '{"classification": "<one_of_the_supported_classes>"}'
