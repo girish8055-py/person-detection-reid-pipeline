@@ -21,8 +21,14 @@ class ScreenshotManager:
         lower = tid_str.lower()
         det_class = str(detection.get("class", "object")).strip().lower() if isinstance(detection, dict) else "object"
 
-        # Keep the ID's own class prefix (e.g. Person_001, Vehicle_001, Drone_001)
-        folder_name = lower if "_" in lower else f"{det_class}_{lower}"
+        # Use the verified class prefix for the folder name (e.g. vehicle_002 instead of drone_002)
+        if "_" in lower and det_class != "object":
+            suffix = lower.split("_", 1)[1]
+            folder_name = f"{det_class}_{suffix}"
+        elif "_" in lower:
+            folder_name = lower
+        else:
+            folder_name = f"{det_class}_{lower}"
         target_folder = os.path.join(self.output_folder, folder_name)
         os.makedirs(target_folder, exist_ok=True)
 
@@ -31,10 +37,8 @@ class ScreenshotManager:
         # Draw green bounding box around the target
         cv2.rectangle(image, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-        if "_" in lower:
-            label = tid_str
-        elif isinstance(detection, dict) and detection.get("class"):
-            label = f"{det_class}_{tid_str}"
+        if isinstance(detection, dict) and detection.get("class"):
+            label = det_class.capitalize()
         else:
             label = tid_str
 

@@ -208,7 +208,7 @@ class VideoProcessor:
         MIN_HITS = 2
         history = {}       # target id -> [(0-based frame index, bbox, confidence)]
         verify_crops = {}  # target id -> [(confidence, time, crop)], best two
-
+        frame_detections = {}
         while True:
             # grab() decodes; retrieve() (BGR conversion) only for frames sent to detection.
             t0 = time.perf_counter()
@@ -288,6 +288,15 @@ class VideoProcessor:
 
                     detections = person_manager.update(detections, current_time)
 
+                    frame_detections[frame_count] = [
+                        {
+                            "person_id": det.get("person_id"),
+                            "bbox": det.get("bbox"),
+                            "confidence": det.get("confidence", 0.0),
+                        }
+                        for det in detections
+                    ]
+
                     det_info = [
                         f"Track #{det['track_id']} ({det.get('person_id', 'N/A')}): class='{det.get('class', 'person')}' (conf={det['confidence']:.2f})"
                         for det in detections
@@ -309,7 +318,7 @@ class VideoProcessor:
                         target_id = det.get("target_id") or det.get("person_id")
                         history.setdefault(target_id, []).append((frame_count - 1, det["bbox"], det["confidence"]))
                         _keep_verify_crop(verify_crops.setdefault(target_id, []), frame, det, current_time)
-                        screenshot_manager.save_detection_evidence(frame, target_id, det)
+                        # Evidence images are saved in Pass 2 only for VLM-verified targets
                     timings["evidence"] += time.perf_counter() - t0
 
             if total_frames > 0 and frame_count % 300 == 0:
@@ -329,7 +338,7 @@ class VideoProcessor:
         MIN_DURATIONS = {
             "drone": 0.25,
             "person": 1.00,
-            "vehicle": 1.20,
+            "vehicle": 1.00,
         }
         persons = {}
         for p_id, p_data in all_persons.items():
@@ -405,29 +414,32 @@ class VideoProcessor:
                 fallback_class=p_data.get("class", "person"),
                 allowed_classes=model_classes
             )
-            # Step 4: VLM Negative Rejection Gate - Purge evidence folder if rejected
+            # Step 4: VLM Negative Rejection Gate with Tiny-Object Protection
             unverified = False
             if verified_class in ("background", "noise"):
-                confs = [h[2] for h in history.get(p_id, [])]
+                track_hist = history.get(p_id, [])
+                confs = [h[2] for h in track_hist]
+                areas = [(h[1][2] - h[1][0]) * (h[1][3] - h[1][1]) for h in track_hist if h[1]]
                 mean_conf = sum(confs) / len(confs) if confs else 0.0
-                unverified = len(confs) >= STRONG_TRACK_MIN_HITS and mean_conf >= STRONG_TRACK_MIN_CONF
-                if not unverified:
-                    # Purge the rejected target's images; nothing of it is kept.
+                avg_area = sum(areas) / len(areas) if areas else 0.0
+
+                is_tiny_valid = (avg_area < 2500) and (len(confs) >= 3) and (mean_conf >= 0.30)
+                if not is_tiny_valid:
                     shutil.rmtree(os.path.join(output_folder, str(p_id).lower()), ignore_errors=True)
                     logger.info(
-                        "[VLM REJECT] Target %s rejected as %s by VLM (hits=%d, mean conf=%.2f).",
-                        p_id, verified_class, len(confs), mean_conf,
+                        "[VLM REJECT] Target %s rejected as '%s' by VLM (area=%.0f, hits=%d, conf=%.2f) — dropping.",
+                        p_id, verified_class, avg_area, len(confs), mean_conf,
                     )
-                    print(f"[VLM REJECT] Target {p_id} rejected as '{verified_class}' by VLM — discarding.")
+                    print(f"[VLM REJECT] Target {p_id} rejected as '{verified_class}' by VLM — dropping.")
                     rejected_target_ids.add(p_id)
                     continue
-                logger.warning(
-                    "[VLM OVERRIDE] Target %s: VLM said %s but the track is strong (hits=%d, mean conf=%.2f); "
-                    "keeping '%s' as UNVERIFIED.",
-                    p_id, verified_class, len(confs), mean_conf, p_data.get("class", "person"),
+
+                logger.info(
+                    "[TINY OBJECT KEPT] Target %s kept as '%s' despite VLM '%s' (area=%.0f, hits=%d, conf=%.2f).",
+                    p_id, p_data.get("class", "person"), verified_class, avg_area, len(confs), mean_conf,
                 )
+                p_data["vlm_rejected"] = True
                 verified_class = p_data.get("class", "person")
-                p_data["evidence_prefix"] = "unverified"
 
             if verified_class:
                 p_data["class"] = verified_class
@@ -504,6 +516,69 @@ class VideoProcessor:
         timings["vlm"] = time.perf_counter() - t_vlm
 
         json_writer.write(persons)
+
+        # Render VLM-verified annotated video (only VLM-verified targets with corrected classes)
+        verified_video_path = os.path.join(output_folder, "verified_detection.mp4")
+        raw_video_path = os.path.join(output_folder, "verified_detection_raw.mp4")
+        cap_out = cv2.VideoCapture(video_path)
+        if cap_out.isOpened():
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            cv_writer = cv2.VideoWriter(raw_video_path, fourcc, video_fps, (width, height))
+            f_idx = 0
+            last_dets = []
+            while True:
+                ret, frm = cap_out.read()
+                if not ret:
+                    break
+                f_idx += 1
+                is_sampled = f_idx in frame_detections
+                if is_sampled:
+                    last_dets = frame_detections[f_idx]
+                raw_frm = frm.copy() if is_sampled else None
+                for det in last_dets:
+                    pid = det.get("person_id")
+                    if pid not in persons:
+                        continue
+                    if persons[pid].get("vlm_rejected"):
+                        continue
+                    bbox = det.get("bbox")
+                    if bbox and len(bbox) >= 4:
+                        x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+                        cls_label = persons[pid].get("class", "object")
+                        if is_sampled and raw_frm is not None:
+                            screenshot_manager.save_detection_evidence(
+                                raw_frm, pid, {"bbox": [x1, y1, x2, y2], "class": cls_label}
+                            )
+                        label = f"{cls_label} ({pid}) {det.get('confidence', 0.0):.2f}"
+                        cv2.rectangle(frm, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                        cv2.putText(frm, label, (x1, max(y1 - 8, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                if cv_writer.isOpened():
+                    cv_writer.write(frm)
+
+            cap_out.release()
+            cv_writer.release()
+
+            # Re-encode to H.264 MP4 (+faststart) so the video plays in browsers (Chrome)
+            try:
+                import subprocess
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", raw_video_path,
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                        verified_video_path,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                if os.path.exists(raw_video_path):
+                    os.remove(raw_video_path)
+            except Exception as ff_err:
+                logger.warning("ffmpeg H.264 transcode failed (%s); keeping mp4v output.", ff_err)
+                if os.path.exists(raw_video_path):
+                    os.replace(raw_video_path, verified_video_path)
+
+            logger.info("Saved VLM-verified annotated video to: %s", verified_video_path)
 
         total = time.perf_counter() - t_job
         logger.info(

@@ -24,6 +24,25 @@ import requests
 logger = logging.getLogger(__name__)
 
 OLLAMA_URL = os.getenv("OLLAMA_API_URL", "http://localhost:11434/api/generate")
+REJECT_EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vlm_reject_examples")
+_REJECT_EXAMPLES_CACHE: Optional[List[str]] = None
+
+
+def _load_reject_examples() -> List[str]:
+    """Load and cache base64-encoded false-positive example images once."""
+    global _REJECT_EXAMPLES_CACHE
+    if _REJECT_EXAMPLES_CACHE is not None:
+        return _REJECT_EXAMPLES_CACHE
+
+    examples: List[str] = []
+    if os.path.isdir(REJECT_EXAMPLES_DIR):
+        for fname in sorted(os.listdir(REJECT_EXAMPLES_DIR)):
+            if fname.lower().endswith((".jpg", ".jpeg", ".png")):
+                enc = _encode_image(os.path.join(REJECT_EXAMPLES_DIR, fname))
+                if enc:
+                    examples.append(enc)
+    _REJECT_EXAMPLES_CACHE = examples
+    return examples
 
 
 def _encode_image(image_path: str, max_dim: int = 512) -> Optional[str]:
@@ -94,19 +113,30 @@ def verify_object_class(
 
     valid_list_str = ", ".join([f'"{c}"' for c in sorted(valid_set)])
 
+    reject_examples = _load_reject_examples()
+    all_images = reject_examples + images_b64
+    example_note = ""
+    if reject_examples:
+        example_note = (
+            f"NOTE: The first {len(reject_examples)} image(s) are EXAMPLES of FALSE DETECTIONS ('background') "
+            "that you MUST reject. Classify ONLY the remaining target keyframe image(s).\n\n"
+        )
+
     # VLM Prompt Directive:
     prompt = (
         "You are an aerial surveillance image classifier, verifier, and false-positive filter.\n"
+        f"{example_note}"
         "Look closely at the keyframe image(s) below showing a detected subject from an aerial video.\n\n"
         "YOUR CRITICAL MISSION:\n"
-        f"Verify the visual classification of the object (detector tentatively labeled it as '{clean_fallback}').\n"
+        "Verify the visual classification of the object inside the thin RED box.\n"
         f"You MUST classify the object into EXACTLY ONE of the supported classes: [{valid_list_str}].\n\n"
         "CRITICAL INSTRUCTIONS:\n"
         "  - The target is the object inside the thin RED box; judge only that object. It may be small or blurry.\n"
         "  - Examine the visual shape and features of the target object in the frame.\n"
         "  - Base your classification strictly on the true physical shape of the subject.\n"
-        "  - HOST DRONE PARTS (IMPORTANT): If the box contains a close-up of a propeller, rotor, motor, arm, wire, or landing gear attached to the edge/corner of the frame (part of the host drone carrying the camera, NOT a separate flying drone in the distance), classify it as 'background' so it is dropped.\n"
-        "  - VEHICLES VS PEOPLE: If the object inside the box is a car, van, truck, SUV, bus, or any wheeled motorized vehicle, classify it as 'vehicle' (even if people are standing next to it).\n"
+        "  - DRONE PARTS (IMPORTANT): If the box contains a close-up of a propeller, rotor, motor, arm, wire, or landing gear attached to the edge/corner of the frame (part of the host drone carrying the camera, NOT a separate flying drone in the distance), classify it as 'background' so it is dropped.\n"
+        "  - SHADOWS & GROUND (IMPORTANT): If the box only contains grass, dirt, soil, rocks, or a SHADOW on the ground (even a drone-shaped shadow), classify it as 'background'.\n"
+        "  - VEHICLES VS PEOPLE: Only classify as 'vehicle' if a car, van, truck, SUV, bus, or tractor itself is centered INSIDE the thin RED box. If a human/person is inside the red box and a vehicle is only nearby in the background, classify as 'person'.\n"
         "  - If the image shows only empty ground, grass, rocks, tree branches, shadows, road markings, or noise without any person, vehicle, or separate drone, classify as 'background'.\n"
         f"  - Do NOT invent outside classes. Your response MUST be one of: [{valid_list_str}].\n\n"
         "Respond with ONLY a JSON object:\n"
@@ -115,8 +145,9 @@ def verify_object_class(
 
     payload = {
         "model": "qwen2.5vl:7b",
+        # "model": "qwen2.5vl:3b",
         "prompt": prompt,
-        "images": images_b64,
+        "images": all_images,
         "stream": False,
         "format": "json",
         "options": {"temperature": 0.1},

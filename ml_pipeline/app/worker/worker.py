@@ -182,6 +182,7 @@ RESPOND IN VALID JSON ONLY:
 
     payload = {
         "model": "qwen2.5vl:7b",
+        # "model": "qwen2.5vl:3b",
         "prompt": prompt,
         "images": images_b64,
         "stream": False,
@@ -326,12 +327,13 @@ def upload_to_azure(file_path, filename, flight_id="default", sas_url=None, base
         # Append /threatimages/{flightid}/{filename}.jpg inside the URL
         upload_url = f"{container_url}/threatimages/{flight_id}/{azure_filename}{sas_token}"
         
+        content_type = "video/mp4" if file_path.lower().endswith(".mp4") else "image/jpeg"
         with open(file_path, "rb") as data:
             response = requests.put(
                 upload_url,
                 data=data,
-                headers={"x-ms-blob-type": "BlockBlob"},
-                timeout=60
+                headers={"x-ms-blob-type": "BlockBlob", "Content-Type": content_type},
+                timeout=300 if content_type == "video/mp4" else 60
             )
             response.raise_for_status()
             
@@ -718,10 +720,22 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             payload = build_result_json(
                 persons
             )
+            video_blob_url = None
+            verified_video_path = os.path.join(output_folder, "verified_detection.mp4")
+            if os.path.exists(verified_video_path):
+                video_blob_url = upload_to_azure(
+                    verified_video_path,
+                    f"annotated_{task_id}.mp4",
+                    flight_id=job.get("flight_id", "default"),
+                    sas_url=job.get("upload_url"),
+                    base_url=base_url,
+                )
 
             # Enrich results with VLM description and action recommendation
             first_person_data = list(persons.values())[0] if persons else {}
             for person_result in payload["results"]:
+                if video_blob_url:
+                    person_result["detection_video"] = video_blob_url
                 p_id_str = person_result.get("id_number")
                 p_id = None
                 if p_id_str:
