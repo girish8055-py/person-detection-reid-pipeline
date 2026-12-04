@@ -303,7 +303,7 @@ RESPOND IN VALID JSON ONLY:
     return desc, act, target_class, sev_label
 
 
-def upload_to_azure(file_path, filename, flight_id="default", sas_url=None, base_url=None):
+def upload_to_azure(file_path, filename, flight_id="default", sas_url=None, base_url=None, blob_path=None):
     azure_filename = filename if filename.lower().endswith((".jpg", ".jpeg")) else f"{filename}.jpg"
     if not base_url:
         base_url = PROD_BASE_URL
@@ -324,8 +324,9 @@ def upload_to_azure(file_path, filename, flight_id="default", sas_url=None, base
         container_url = parts[0].rstrip("/")
         sas_token = "?" + parts[1] if len(parts) > 1 else ""
         
-        # Append /threatimages/{flightid}/{filename}.jpg inside the URL
-        upload_url = f"{container_url}/threatimages/{flight_id}/{azure_filename}{sas_token}"
+        # Use explicit blob_path if provided, else default to threatimages/{flight_id}/{azure_filename}
+        target_path = blob_path.lstrip("/") if blob_path else f"threatimages/{flight_id}/{azure_filename}"
+        upload_url = f"{container_url}/{target_path}{sas_token}"
         
         content_type = "video/mp4" if file_path.lower().endswith(".mp4") else "image/jpeg"
         with open(file_path, "rb") as data:
@@ -337,7 +338,7 @@ def upload_to_azure(file_path, filename, flight_id="default", sas_url=None, base
             )
             response.raise_for_status()
             
-        return f"{container_url}/threatimages/{flight_id}/{azure_filename}"
+        return f"{container_url}/{target_path}"
     except Exception as e:
         if "403" in str(e):
             logger.warning("[AZURE SAS EXPIRED] Azure SAS Token authentication failed (403 Forbidden). The SAS token sent by the backend server is expired. Using fallback URL.")
@@ -725,10 +726,11 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
             if os.path.exists(verified_video_path):
                 video_blob_url = upload_to_azure(
                     verified_video_path,
-                    f"annotated_{task_id}.mp4",
+                    "detection_video.mp4",
                     flight_id=job.get("flight_id", "default"),
                     sas_url=job.get("upload_url"),
                     base_url=base_url,
+                    blob_path=f"{task_id}/detections/detection_video.mp4",
                 )
 
             # Enrich results with VLM description and action recommendation
