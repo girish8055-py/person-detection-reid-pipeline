@@ -603,15 +603,14 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                     time_str = f"sec_{int(entry_time)}"
                 
                 # Check for the screenshot and rename it (ensure .jpg extension)
-                person_dir = os.path.join(output_folder, f"person_{raw_person_id}")
+                verified_dir_name = f"{det_cls.lower()}_{raw_person_id.split('_', 1)[1]}" if "_" in raw_person_id else raw_person_id.lower()
+                person_dir = os.path.join(output_folder, verified_dir_name)
                 if not os.path.exists(person_dir):
-                    alt_dir = os.path.join(output_folder, raw_person_id.lower())
-                    if os.path.exists(alt_dir):
-                        person_dir = alt_dir
-                    else:
-                        alt_dir2 = os.path.join(output_folder, f"person_{pk}")
-                        if os.path.exists(alt_dir2):
-                            person_dir = alt_dir2
+                    for cand in (f"person_{raw_person_id}", raw_person_id.lower(), f"person_{pk}"):
+                        alt_dir = os.path.join(output_folder, cand)
+                        if os.path.exists(alt_dir):
+                            person_dir = alt_dir
+                            break
                 
                 # Evidence Upload Policy:
                 # ONLY images verified by the VLM (vlm_verified_*), or of a strong track kept
@@ -635,7 +634,6 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
                     src_file = os.path.join(person_dir, src_name)
                     # If vlm_verified with class slug is not found, check generic vlm_verified
                     if not os.path.exists(src_file):
-                        # Fallback to any vlm_verified matching prefix
                         found = False
                         if os.path.exists(person_dir):
                             for fname in os.listdir(person_dir):

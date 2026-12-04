@@ -558,6 +558,30 @@ class VideoProcessor:
             cap_out.release()
             cv_writer.release()
 
+            # Rename Pass 2 evidence images to vlm_verified_<class>_*.jpg
+            for p_id, p_data in persons.items():
+                cls_slug = str(p_data.get("class", "object")).strip().lower()
+                ev_prefix = p_data.get("evidence_prefix", "vlm_verified")
+                raw_id = str(p_id).lower()
+                v_folder = f"{cls_slug}_{raw_id.split('_', 1)[1]}" if "_" in raw_id else f"{cls_slug}_{raw_id}"
+                target_ev_folder = os.path.join(output_folder, v_folder)
+                if not os.path.isdir(target_ev_folder):
+                    target_ev_folder = os.path.join(output_folder, raw_id)
+                if os.path.isdir(target_ev_folder):
+                    for old_f, new_f in {
+                        "first_detection.jpg": f"{ev_prefix}_{cls_slug}_first.jpg",
+                        "middle_detection.jpg": f"{ev_prefix}_{cls_slug}_middle.jpg",
+                        "best_detection.jpg": f"{ev_prefix}_{cls_slug}_best.jpg",
+                        "last_detection.jpg": f"{ev_prefix}_{cls_slug}_last.jpg",
+                    }.items():
+                        src_p = os.path.join(target_ev_folder, old_f)
+                        dst_p = os.path.join(target_ev_folder, new_f)
+                        if os.path.isfile(src_p):
+                            try:
+                                os.replace(src_p, dst_p)
+                            except Exception as e:
+                                logger.warning("Could not rename evidence %s to %s: %s", src_p, dst_p, e)
+
             # Re-encode to H.264 MP4 (+faststart) so the video plays in browsers (Chrome)
             try:
                 import subprocess
