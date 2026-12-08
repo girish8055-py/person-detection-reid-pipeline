@@ -75,13 +75,19 @@ class PersonDetector:
         """Device the last detection actually ran on (None before the first one)."""
         return getattr(getattr(self.model, "predictor", None), "device", None)
 
-    def detect(self, frame):
+    def detect(self, frame, allowed_classes=None):
         """
-        Detect and track people in a frame.
+        Detect and track objects in a frame.
 
         Returns:
             List of tracked detections.
         """
+        target_cls_ids = None
+        if allowed_classes:
+            allowed_set = {normalize_class(c) for c in allowed_classes}
+            names = getattr(self.model, "names", {})
+            if isinstance(names, dict):
+                target_cls_ids = [cid for cid, cname in names.items() if normalize_class(cname) in allowed_set]
 
         results = self.model.track(
             source=frame,
@@ -89,6 +95,7 @@ class PersonDetector:
             tracker=self.tracker,
             conf=self.confidence,
             iou=0.50,
+            classes=target_cls_ids,
             device=0,  # GPU only; app.py exits at startup if CUDA is missing
             half=True,
             quantize=16,

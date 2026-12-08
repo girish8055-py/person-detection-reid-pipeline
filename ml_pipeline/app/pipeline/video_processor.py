@@ -117,6 +117,7 @@ class VideoProcessor:
         telemetry_data: list = None,
         video_start_epoch: float = None,
         metrics=None,
+        allowed_classes: list = None,
     ):
         """
         Runs the full detection + ReID pipeline on a video file.
@@ -237,7 +238,7 @@ class VideoProcessor:
                         continue
 
                 t0 = time.perf_counter()
-                raw_detections = self.detector.detect(frame)
+                raw_detections = self.detector.detect(frame, allowed_classes=allowed_classes)
                 timings["detect"] += time.perf_counter() - t0
 
                 # Maintain Frame-Hit Counter across frames for all tracked objects
@@ -407,12 +408,12 @@ class VideoProcessor:
             kf_paths = p_data.get("keyframes", [])
             appearances = p_data.get("appearances", [])
 
-            # First, perform VLM class verification constrained to the model's supported classes
+            # First, perform VLM class verification constrained to the requested/model classes
             verified_class = verify_object_class(
                 keyframe_paths=kf_paths,
                 target_id=str(p_id),
                 fallback_class=p_data.get("class", "person"),
-                allowed_classes=model_classes
+                allowed_classes=allowed_classes or model_classes
             )
             # Step 4: VLM Negative Rejection Gate with Tiny-Object Protection
             unverified = False

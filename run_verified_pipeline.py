@@ -32,7 +32,7 @@ def organize_outputs(output_dir: str):
             continue
         src_path = os.path.join(output_dir, entry)
 
-        if os.path.isfile(src_path) and entry.lower().endswith("dji1.mp4"):
+        if os.path.isfile(src_path) and entry.lower().endswith("dji4.mp4"):
             shutil.move(src_path, os.path.join(video_dir, entry))
         elif os.path.isdir(src_path):
             dst_path = os.path.join(images_dir, entry)
@@ -58,6 +58,12 @@ def main():
     )
     parser.add_argument("--conf", type=float, default=0.25, help="Detection confidence threshold")
     parser.add_argument("--fps", type=int, default=2, help="Target processing FPS")
+    parser.add_argument(
+        "--classes",
+        nargs="+",
+        default=None,
+        help="Optional list of classes to detect (e.g. --classes person vehicle)",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.video):
@@ -80,6 +86,7 @@ def main():
     results = processor.process_video(
         video_path=args.video,
         output_folder=args.output,
+        allowed_classes=args.classes,
     )
 
     organize_outputs(args.output)

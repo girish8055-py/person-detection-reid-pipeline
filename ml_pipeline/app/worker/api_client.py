@@ -111,6 +111,14 @@ def fetch_pending_job(base_url=PROD_BASE_URL):
             # Fallback to all logs so parse_video_start_epoch can scan log messages
             flightdata = flight_logs
 
+        raw_classes = task.get("detection_classes")
+        if isinstance(raw_classes, str):
+            allowed_classes = [raw_classes.lower().strip()] if raw_classes.strip() else None
+        elif isinstance(raw_classes, list):
+            allowed_classes = [str(c).lower().strip() for c in raw_classes if str(c).strip()] or None
+        else:
+            allowed_classes = None
+
         return {
             "task_id": task["task_id"],
             "flight_id": task["flight_id"],
@@ -122,6 +130,7 @@ def fetch_pending_job(base_url=PROD_BASE_URL):
             "upload_url": task.get("upload_url") or task.get("sas_url") or task.get("azure_sas_url") or task.get("upload_sas_url"),
             "model_url": task.get("model_url") or task.get("detection_model_url") or task.get("weights_url") or task.get("model_path"),
             "model_name": task.get("model_name") or task.get("detection_model_name"),
+            "classes": allowed_classes,
         }
 
     except requests.exceptions.RequestException as req_err:

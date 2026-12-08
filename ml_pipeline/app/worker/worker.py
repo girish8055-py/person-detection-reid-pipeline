@@ -575,7 +575,9 @@ def worker_loop(app_module, server_name="Auto Server Queue", base_url=None):
 
                     model_name=model_name,
 
-                    metrics=metrics
+                    metrics=metrics,
+
+                    allowed_classes=job.get("classes"),
 
                 )
             metrics.mark("processing")
