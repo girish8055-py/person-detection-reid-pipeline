@@ -525,18 +525,43 @@ class VideoProcessor:
         if cap_out.isOpened():
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             cv_writer = cv2.VideoWriter(raw_video_path, fourcc, video_fps, (width, height))
+            sampled_frames = sorted(frame_detections.keys())
+            s_ptr = 0
             f_idx = 0
-            last_dets = []
             while True:
                 ret, frm = cap_out.read()
                 if not ret:
                     break
                 f_idx += 1
+                while s_ptr + 1 < len(sampled_frames) and sampled_frames[s_ptr + 1] <= f_idx:
+                    s_ptr += 1
+
                 is_sampled = f_idx in frame_detections
-                if is_sampled:
-                    last_dets = frame_detections[f_idx]
                 raw_frm = frm.copy() if is_sampled else None
-                for det in last_dets:
+
+                if is_sampled:
+                    draw_dets = frame_detections[f_idx]
+                elif sampled_frames and sampled_frames[s_ptr] < f_idx and s_ptr + 1 < len(sampled_frames):
+                    f_prev = sampled_frames[s_ptr]
+                    f_next = sampled_frames[s_ptr + 1]
+                    alpha = (f_idx - f_prev) / float(f_next - f_prev)
+                    next_map = {d["person_id"]: d for d in frame_detections[f_next]}
+                    draw_dets = []
+                    for d_prev in frame_detections[f_prev]:
+                        pid = d_prev.get("person_id")
+                        if pid in next_map and d_prev.get("bbox") and next_map[pid].get("bbox"):
+                            b1 = d_prev["bbox"]
+                            b2 = next_map[pid]["bbox"]
+                            interp_bbox = [b1[k] + alpha * (b2[k] - b1[k]) for k in range(4)]
+                            draw_dets.append({
+                                "person_id": pid,
+                                "bbox": interp_bbox,
+                                "confidence": d_prev.get("confidence", 0.0),
+                            })
+                else:
+                    draw_dets = []
+
+                for det in draw_dets:
                     pid = det.get("person_id")
                     if pid not in persons:
                         continue
