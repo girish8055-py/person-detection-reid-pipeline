@@ -57,7 +57,7 @@ def main():
         help="Root output directory",
     )
     parser.add_argument("--conf", type=float, default=0.25, help="Detection confidence threshold")
-    parser.add_argument("--fps", type=int, default=2, help="Target processing FPS")
+    parser.add_argument("--fps", type=int, default=10, help="Target processing FPS")
     parser.add_argument(
         "--classes",
         nargs="+",
