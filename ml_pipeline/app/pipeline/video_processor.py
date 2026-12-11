@@ -537,6 +537,10 @@ class VideoProcessor:
                     s_ptr += 1
 
                 is_sampled = f_idx in frame_detections
+                # Boxes are held only between detector samples. A sampled frame with
+                # no detections clears them, otherwise they stay on empty background.
+                if f_idx % skip_interval == 0:
+                    last_dets = frame_detections.get(f_idx, [])
                 raw_frm = frm.copy() if is_sampled else None
 
                 if is_sampled:
